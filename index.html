@@ -1,0 +1,1543 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI安全防護監測系統</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/dist/face-api.js" crossorigin="anonymous"></script>
+<style>
+  body { margin:0; background:#0b0f14; color:#e5e7eb; overflow-x:hidden; }
+  #video { display:none; }
+  #stage { position:relative; width:100%; max-width:100%; margin:0 auto; aspect-ratio:4/3; background:#000; border-radius:1rem; overflow:hidden; }
+  #canvas { width:100%; height:100%; display:block; transform:scaleX(-1); }
+  .status-dot { width:14px; height:14px; border-radius:9999px; display:inline-block; }
+  .badge-normal { background:#10b981; }
+  .badge-suspect { background:#f59e0b; }
+  .badge-fall { background:#ef4444; animation:pulse 1s infinite; }
+  .badge-none { background:#6b7280; }
+  @keyframes pulse { 0%,100%{opacity:1;} 50%{opacity:.35;} }
+  #alarm-overlay { position:fixed; inset:0; background:rgba(153,27,27,.94); display:none; align-items:center; justify-content:center; z-index:100; text-align:center; }
+  #alarm-overlay.show { display:flex; }
+  @keyframes flashbg { 0%,100%{ background:rgba(153,27,27,.94);} 50%{ background:rgba(220,38,38,.98);} }
+  #alarm-overlay.show { animation:flashbg 0.6s infinite; }
+  .metric-box { background:#111827; border:1px solid #1f2937; border-radius:.75rem; padding:.75rem 1rem; }
+  input[type=range] { accent-color:#14b8a6; }
+  .log-item { border-bottom:1px solid #1f2937; padding:.4rem 0; font-size:.85rem; }
+</style>
+</head>
+<body class="min-h-screen">
+
+<div class="max-w-7xl mx-auto p-4 md:p-6">
+  <header class="mb-5 text-center">
+    <h1 class="text-2xl md:text-3xl font-black text-teal-300">🛡️ AI安全防護監測系統</h1>
+    <p class="text-sm text-gray-400 mt-1">透過攝影機即時分析姿勢,偵測到疑似跌倒時將發出警報(僅供展示,非醫療器材)</p>
+  </header>
+
+  <div class="grid md:grid-cols-12 gap-5">
+    <!-- 左側:攝影機畫面與人臉辨識 -->
+    <div class="md:col-span-8">
+      <div id="stage">
+        <video id="video" playsinline></video>
+        <canvas id="canvas"></canvas>
+        <div id="face-overlay" class="absolute inset-0 pointer-events-none"></div>
+        <div id="fire-overlay" class="absolute inset-0" style="pointer-events:none;"></div>
+        <div id="fire-chip" class="absolute bottom-3 left-3 bg-black/60 rounded-full px-3 py-1.5 text-xs font-bold pointer-events-none">🔥 火災偵測:未啟動</div>
+        <div class="absolute top-3 left-3 flex items-center gap-2 bg-black/60 rounded-full px-3 py-1.5">
+          <span id="status-dot" class="status-dot badge-none"></span>
+          <span id="status-text" class="text-sm font-bold">尚未啟動</span>
+        </div>
+        <div class="absolute top-3 right-3 bg-black/60 rounded-full px-3 py-1.5 text-sm font-bold">
+          👤 <span id="identity-text">未辨識</span>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap gap-3 mt-4 justify-center">
+        <button id="start-btn" class="bg-teal-500 hover:bg-teal-400 text-black font-bold px-5 py-2.5 rounded-full">▶️ 啟動攝影機</button>
+        <button id="stop-btn" class="bg-gray-700 hover:bg-gray-600 font-bold px-5 py-2.5 rounded-full" disabled>⏹️ 停止</button>
+        <button id="test-btn" class="bg-amber-500 hover:bg-amber-400 text-black font-bold px-5 py-2.5 rounded-full">🧪 測試警報畫面</button>
+      </div>
+
+      <!-- 移至左側下方：人臉辨識 -->
+      <div class="metric-box mt-5">
+        <h2 class="font-bold text-teal-300 mb-2">👤 人臉辨識</h2>
+        <label class="flex items-center gap-2 text-sm">
+          <input id="face-toggle" type="checkbox" checked class="w-4 h-4"> 啟用人臉辨識(跌倒時標示是誰)
+        </label>
+        <p id="face-status" class="text-xs mt-2 text-gray-400">啟動攝影機後會自動載入辨識模型</p>
+
+        <div class="flex gap-2 mt-3">
+          <input id="reg-name" type="text" maxlength="20" placeholder="輸入姓名" class="flex-1 min-w-0 text-black text-sm rounded px-2 py-1.5">
+          <button id="reg-btn" class="bg-teal-600 hover:bg-teal-500 text-sm font-bold px-3 py-1.5 rounded whitespace-nowrap">📷 註冊</button>
+        </div>
+        <p class="text-xs text-gray-500 mt-1">註冊時請單獨正對鏡頭,系統會自動擷取 3 組臉部特徵。</p>
+
+        <div class="mt-3">
+          <div class="flex justify-between text-xs text-gray-400"><span>辨識嚴格度</span><span id="face-thr-label">0.50</span></div>
+          <input id="face-thr" type="range" min="0.35" max="0.65" step="0.01" value="0.50" class="w-full">
+          <div class="flex justify-between text-xs text-gray-500"><span>嚴格(較不易認錯)</span><span>寬鬆(較易認出)</span></div>
+        </div>
+
+        <h3 class="text-sm font-bold mt-3 mb-1">已註冊使用者</h3>
+        <div id="face-list" class="space-y-1"><p class="text-gray-500 text-sm">尚無註冊使用者</p></div>
+        <p class="text-xs text-gray-500 mt-2">臉部特徵屬於個人生物辨識資料,請取得本人同意後再註冊,並妥善保管 Apps Script 網址。</p>
+      </div>
+    </div>
+
+    <!-- 右側:設定與紀錄 -->
+    <div class="md:col-span-4 space-y-4">
+      <div class="metric-box">
+        <h2 class="font-bold text-teal-300 mb-2">⚙️ 靈敏度設定</h2>
+        <input id="sensitivity" type="range" min="1" max="5" value="3" class="w-full">
+        <div class="flex justify-between text-xs text-gray-400"><span>不易誤判</span><span>快速反應</span></div>
+        <label class="flex items-center gap-2 mt-3 text-sm">
+          <input id="sound-toggle" type="checkbox" checked class="w-4 h-4"> 警報聲音
+        </label>
+        <label class="flex items-center gap-2 mt-2 text-sm">
+          <input id="debug-toggle" type="checkbox" class="w-4 h-4"> 顯示偵測數值(除錯)
+        </label>
+      </div>
+
+      <div class="metric-box">
+        <h2 class="font-bold text-teal-300 mb-2">🤖 Gemini 影像分析</h2>
+        <label class="flex items-center gap-2 text-sm">
+          <input id="gemini-toggle" type="checkbox" class="w-4 h-4"> 啟用 Gemini 視覺判斷
+        </label>
+        <p id="gemini-status" class="text-xs mt-1 text-gray-400">未啟用</p>
+
+        <div class="mt-3">
+          <label class="text-xs text-gray-400">定時巡檢</label>
+          <select id="gemini-interval" class="w-full text-black text-sm rounded px-2 py-1.5 mt-1">
+            <option value="0">不巡檢(僅本機偵測到異常時複核)</option>
+            <option value="15">每 15 秒</option>
+            <option value="30">每 30 秒</option>
+            <option value="60" selected>每 60 秒</option>
+            <option value="120">每 2 分鐘</option>
+            <option value="300">每 5 分鐘</option>
+          </select>
+        </div>
+
+        <div class="flex gap-2 mt-3 flex-wrap">
+          <button id="gemini-now-btn" class="bg-indigo-600 hover:bg-indigo-500 text-xs font-bold px-3 py-1.5 rounded">🔍 立即分析一次</button>
+          <button id="health-test-btn" class="bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold px-3 py-1.5 rounded">🧪 測試身體不適警報</button>
+        </div>
+        <div id="gemini-result" class="hidden mt-3 text-xs text-gray-300 bg-gray-900 rounded p-2"></div>
+        <p id="gemini-count" class="text-xs text-gray-500 mt-2">今日已分析 0 次</p>
+        <p class="text-xs text-amber-300 mt-2">⚠️ 啟用後,攝影機畫面截圖會傳送到 Google Gemini 分析。使用免費額度時,Google 可能將內容用於改善產品,且可能有人工審閱;請勿拍攝未同意的人,或改用已綁定帳單的付費方案。</p>
+        <p class="text-xs text-gray-500 mt-1">「疑似身體不適」只是影像上的提醒(手按胸口、表情痛苦),不是醫療診斷。</p>
+      </div>
+
+      <div class="metric-box">
+        <h2 class="font-bold text-teal-300 mb-2">🔥 火災偵測</h2>
+        <label class="flex items-center gap-2 text-sm">
+          <input id="fire-toggle" type="checkbox" checked class="w-4 h-4"> 啟用火災偵測
+        </label>
+        <p id="fire-status" class="text-xs mt-1 text-gray-400">啟動攝影機後開始監控</p>
+
+        <div class="mt-3">
+          <div class="flex justify-between text-xs text-gray-400"><span>靈敏度</span><span id="fire-sens-label">3</span></div>
+          <input id="fire-sens" type="range" min="1" max="5" value="3" class="w-full">
+          <div class="flex justify-between text-xs text-gray-500"><span>不易誤判</span><span>快速反應</span></div>
+        </div>
+
+        <h3 class="text-sm font-bold mt-3 mb-1">重點監控區域</h3>
+        <p class="text-xs text-gray-500 mb-2">未框選時,全畫面偵測到火焰會視為「失火」。框出瓦斯爐或電線/插座後,會分別判為「瓦斯爐起火」「電線走火」。瓦斯爐正常的藍色火焰不會觸發,黃橘色大火焰才會。</p>
+        <div class="flex gap-2 flex-wrap">
+          <button id="zone-gas-btn" class="bg-sky-600 hover:bg-sky-500 text-xs font-bold px-3 py-1.5 rounded">➕ 瓦斯爐區域</button>
+          <button id="zone-wire-btn" class="bg-purple-600 hover:bg-purple-500 text-xs font-bold px-3 py-1.5 rounded">➕ 電線/插座區域</button>
+        </div>
+        <div id="zone-list" class="space-y-1 mt-2"></div>
+
+        <button id="fire-test-btn" class="mt-3 w-full bg-amber-500 hover:bg-amber-400 text-black text-sm font-bold px-3 py-1.5 rounded">🧪 測試火災警報畫面</button>
+        <p class="text-xs text-gray-500 mt-2">這是以影像顏色與閃爍判斷的輔助功能,可能誤判或漏判,不能取代住宅用火災警報器與瓦斯漏氣偵測器。</p>
+      </div>
+
+      <div class="metric-box" id="debug-panel" style="display:none;">
+        <h2 class="font-bold text-teal-300 mb-2">📊 即時數值</h2>
+        <p class="text-sm">身體傾斜角度: <span id="dbg-angle">-</span>°</p>
+        <p class="text-sm">寬高比: <span id="dbg-ratio">-</span></p>
+        <p class="text-sm">下墜速度: <span id="dbg-vel">-</span></p>
+        <p class="text-sm">狀態計時: <span id="dbg-timer">-</span> ms</p>
+      </div>
+
+      <div class="metric-box">
+        <h2 class="font-bold text-teal-300 mb-2">🔗 同步至 Google 試算表 / LINE</h2>
+        <p class="text-xs text-gray-400 mb-2">貼上你的 Google Apps Script Web App 網址。一般事件會寫入 Google Sheet；偵測異常時會存檔並用 LINE Messaging API 推播通知。</p>
+        <input id="sheet-url" type="text" placeholder="https://script.google.com/macros/s/xxx/exec" class="w-full text-black text-sm rounded px-2 py-1.5 mb-2">
+        
+        <div class="mt-3 pt-3 border-t border-gray-800 space-y-2">
+          <div>
+            <label class="text-xs text-gray-400 block mb-1">LINE Bot 通報群組：</label>
+            <select id="line-group-select" class="w-full bg-gray-950 border border-teal-500/60 text-white text-sm rounded px-2.5 py-1.5 focus:outline-none focus:border-teal-400">
+              <option value="all">全部（第1組＋第2組）</option>
+              <option value="none">全不要（不推送 LINE）</option>
+              <option value="group1">第1組 LINE 群組</option>
+              <option value="group2">第2組 LINE 群組</option>
+            </select>
+          </div>
+
+          <div class="bg-gray-900/90 p-2.5 rounded border border-gray-800 space-y-1.5">
+            <div class="text-xs font-bold text-teal-300">📱 第1組 LINE 設定（token / targetId，若留空則用 GAS 屬性預設值）</div>
+            <input id="token" type="password" placeholder="token（第1組 Channel Access Token）" class="w-full text-black text-xs rounded px-2 py-1.5">
+            <input id="targetId" type="text" placeholder="targetId（第1組 User ID / Group ID）" class="w-full text-black text-xs rounded px-2 py-1.5">
+          </div>
+
+          <div class="bg-gray-900/90 p-2.5 rounded border border-gray-800 space-y-1.5">
+            <div class="text-xs font-bold text-sky-300">📱 第2組 LINE 設定（token2 / targetId2，若留空則用 GAS 屬性預設值）</div>
+            <input id="token2" type="password" placeholder="token2（第2組 Channel Access Token）" class="w-full text-black text-xs rounded px-2 py-1.5">
+            <input id="targetId2" type="text" placeholder="targetId2（第2組 User ID / Group ID）" class="w-full text-black text-xs rounded px-2 py-1.5">
+          </div>
+        </div>
+
+        <div class="flex gap-2 mt-3">
+          <button id="save-sheet-url" class="bg-teal-600 hover:bg-teal-500 text-sm font-bold px-3 py-1.5 rounded flex-1">儲存</button>
+          <button id="clear-sheet-url" class="bg-gray-700 hover:bg-gray-600 text-sm font-bold px-3 py-1.5 rounded">清除</button>
+        </div>
+        <p id="sheet-status" class="text-xs mt-2 text-gray-400">尚未設定</p>
+      </div>
+
+      <a id="open-sheet-btn" href="https://docs.google.com/spreadsheets/d/1--o50Qyr39mJRe1jHkhk8cy81r2mkG6WX__y1uo5AFU/edit?gid=540994226#gid=540994226" target="_blank" rel="noopener noreferrer" class="inline-block text-xs bg-emerald-600 hover:bg-emerald-500 font-bold px-3 py-1.5 rounded-full">📊 開啟 Google 試算表</a>
+
+      <div class="metric-box">
+        <h2 class="font-bold text-teal-300 mb-2">📝 事件紀錄</h2>
+        <div id="log-list" class="max-h-64 overflow-y-auto">
+          <p class="text-gray-500 text-sm">尚無紀錄</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 警報全螢幕覆蓋層 -->
+<div id="alarm-overlay">
+  <div class="max-w-md px-6">
+    <div id="alarm-icon" class="text-6xl mb-3">🚨</div>
+    <h2 id="alarm-title" class="text-3xl font-black mb-2">偵測到疑似跌倒！</h2>
+    <p id="alarm-person-row" class="mb-2 text-lg">👤 人員：<span id="alarm-person" class="font-bold">未辨識</span></p>
+    <div id="alarm-fire-row" class="hidden mb-2">
+      <p class="text-lg">🔥 類型：<span id="alarm-fire-type" class="font-bold">失火</span></p>
+      <p class="text-sm text-red-100 mt-1">請立即確認現場；若確認有火災,請撥打 119</p>
+    </div>
+    <div id="alarm-health-row" class="hidden mb-2">
+      <p class="text-lg">🩺 類型：<span id="alarm-health-type" class="font-bold">疑似身體不適</span></p>
+      <p class="text-sm text-red-100 mt-1">請立即聯絡確認；若胸痛、呼吸困難持續，請撥打 119</p>
+    </div>
+    <p id="alarm-reason" class="hidden mb-2 text-sm text-red-100"></p>
+    <p class="mb-4">將於 <span id="countdown" class="font-black text-4xl">15</span> 秒後模擬通知緊急聯絡人</p>
+    <div class="flex flex-col gap-3">
+      <button id="im-ok-btn" class="bg-white text-red-700 font-black px-6 py-3 rounded-full text-lg">我沒事，取消警報</button>
+      <button id="ack-btn" class="hidden bg-gray-900 border border-white font-bold px-6 py-3 rounded-full">我已起身，關閉警報</button>
+    </div>
+    <p id="notified-text" class="mt-4 text-sm text-red-100 hidden">⚠️（模擬）已通知緊急聯絡人，請確認長者狀況</p>
+    <p id="line-status-text" class="mt-2 text-sm text-yellow-100 hidden"></p>
+  </div>
+</div>
+
+<script>
+const videoEl = document.getElementById('video');
+const canvasEl = document.getElementById('canvas');
+const ctx = canvasEl.getContext('2d');
+const statusDot = document.getElementById('status-dot');
+const statusText = document.getElementById('status-text');
+const startBtn = document.getElementById('start-btn');
+const stopBtn = document.getElementById('stop-btn');
+const testBtn = document.getElementById('test-btn');
+const sensitivitySlider = document.getElementById('sensitivity');
+const soundToggle = document.getElementById('sound-toggle');
+const debugToggle = document.getElementById('debug-toggle');
+const debugPanel = document.getElementById('debug-panel');
+const dbgAngle = document.getElementById('dbg-angle');
+const dbgRatio = document.getElementById('dbg-ratio');
+const dbgVel = document.getElementById('dbg-vel');
+const dbgTimer = document.getElementById('dbg-timer');
+const logList = document.getElementById('log-list');
+const alarmOverlay = document.getElementById('alarm-overlay');
+const countdownEl = document.getElementById('countdown');
+const imOkBtn = document.getElementById('im-ok-btn');
+const ackBtn = document.getElementById('ack-btn');
+const notifiedText = document.getElementById('notified-text');
+const lineStatusText = document.getElementById('line-status-text');
+
+let camera = null;
+let pose = null;
+let running = false;
+
+// 跌倒判斷狀態
+let suspectedSince = null;
+let fallState = 'normal'; // normal | suspected | confirmed
+let prevHipY = null;
+let prevT = null;
+let recentVelocities = [];
+let noPersonSince = null;
+let countdownTimer = null;
+let sirenNodes = null;
+
+function addLog(msg, color, type, photoBase64, extra) {
+  if (logList.children.length === 1 && logList.children[0].tagName === 'P' && logList.children[0].textContent === '尚無紀錄') {
+    logList.innerHTML = '';
+  }
+  const div = document.createElement('div');
+  div.className = 'log-item';
+  const now = new Date();
+  const displayTime = now.toLocaleTimeString('zh-TW', {hour12:false});
+  const fullTime = now.toLocaleString('zh-TW', {hour12:false});
+  const span = document.createElement('span');
+  span.className = color || '';
+  span.textContent = `${displayTime} — ${msg}`;
+  div.appendChild(span);
+  logList.prepend(div);
+  syncToSheet(fullTime, msg, type || 'info', photoBase64, extra);
+}
+
+// ---- 同步事件紀錄到 Google 試算表(透過 Apps Script Web App) ----
+const sheetUrlInput = document.getElementById('sheet-url');
+const lineGroupSelect = document.getElementById('line-group-select');
+const tokenInput = document.getElementById('token');
+const targetIdInput = document.getElementById('targetId');
+const token2Input = document.getElementById('token2');
+const targetId2Input = document.getElementById('targetId2');
+const saveSheetBtn = document.getElementById('save-sheet-url');
+const clearSheetBtn = document.getElementById('clear-sheet-url');
+const sheetStatus = document.getElementById('sheet-status');
+
+let sheetWebAppUrl = localStorage.getItem('fallDetectSheetUrl') || '';
+sheetUrlInput.value = sheetWebAppUrl;
+lineGroupSelect.value = localStorage.getItem('fallDetectLineGroup') || 'all';
+tokenInput.value = localStorage.getItem('fallDetect_token') || '';
+targetIdInput.value = localStorage.getItem('fallDetect_targetId') || '';
+token2Input.value = localStorage.getItem('fallDetect_token2') || '';
+targetId2Input.value = localStorage.getItem('fallDetect_targetId2') || '';
+
+function updateSheetStatus() {
+  const modeMap = { all: '全部（第1組＋第2組）', none: '不推送 LINE', group1: '第1組 LINE 群組', group2: '第2組 LINE 群組' };
+  const modeLabel = modeMap[lineGroupSelect.value] || '全部';
+  sheetStatus.textContent = sheetWebAppUrl
+    ? `✅ 已設定（通報模式：${modeLabel}）`
+    : '尚未設定,事件僅記錄在本頁面';
+  sheetStatus.className = 'text-xs mt-2 ' + (sheetWebAppUrl ? 'text-emerald-400' : 'text-gray-400');
+}
+updateSheetStatus();
+
+function saveLineAndSheetSettings() {
+  sheetWebAppUrl = sheetUrlInput.value.trim();
+  localStorage.setItem('fallDetectSheetUrl', sheetWebAppUrl);
+  localStorage.setItem('fallDetectLineGroup', lineGroupSelect.value);
+  localStorage.setItem('fallDetect_token', tokenInput.value.trim());
+  localStorage.setItem('fallDetect_targetId', targetIdInput.value.trim());
+  localStorage.setItem('fallDetect_token2', token2Input.value.trim());
+  localStorage.setItem('fallDetect_targetId2', targetId2Input.value.trim());
+  updateSheetStatus();
+}
+
+saveSheetBtn.addEventListener('click', saveLineAndSheetSettings);
+lineGroupSelect.addEventListener('change', saveLineAndSheetSettings);
+
+clearSheetBtn.addEventListener('click', () => {
+  sheetWebAppUrl = '';
+  sheetUrlInput.value = '';
+  lineGroupSelect.value = 'all';
+  tokenInput.value = '';
+  targetIdInput.value = '';
+  token2Input.value = '';
+  targetId2Input.value = '';
+  localStorage.removeItem('fallDetectSheetUrl');
+  localStorage.removeItem('fallDetectLineGroup');
+  localStorage.removeItem('fallDetect_token');
+  localStorage.removeItem('fallDetect_targetId');
+  localStorage.removeItem('fallDetect_token2');
+  localStorage.removeItem('fallDetect_targetId2');
+  updateSheetStatus();
+});
+
+function postToScript(payload) {
+  if (!sheetWebAppUrl) return;
+  const enriched = Object.assign({}, payload, {
+    lineTarget: lineGroupSelect.value,
+    token: tokenInput.value.trim(),
+    targetId: targetIdInput.value.trim(),
+    token2: token2Input.value.trim(),
+    targetId2: targetId2Input.value.trim()
+  });
+  fetch(sheetWebAppUrl, {
+    method: 'POST',
+    mode: 'no-cors',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(enriched)
+  }).catch(err => console.warn('同步失敗', err));
+}
+
+function syncToSheet(timeStr, msg, type, photoBase64, extra) {
+  const payload = { time: timeStr, event: msg, type: type || 'info' };
+  if (photoBase64) payload.photo = photoBase64;
+  if (extra) Object.assign(payload, extra);
+  postToScript(payload);
+}
+
+function getSettings() {
+  const s = Number(sensitivitySlider.value); // 1~5
+  return {
+    angleThreshold: 65 - s * 3,      // 62 ~ 50 度
+    ratioThreshold: 1.55 - s * 0.06, // 1.49 ~ 1.25
+    confirmDuration: 1900 - s * 220, // 1680 ~ 800 ms
+    velocityThreshold: 0.75
+  };
+}
+
+function setStatus(state) {
+  fallState = state;
+  statusDot.className = 'status-dot';
+  if (state === 'normal') { statusDot.classList.add('badge-normal'); statusText.textContent = '狀態正常'; }
+  else if (state === 'suspected') { statusDot.classList.add('badge-suspect'); statusText.textContent = '疑似異常，觀察中…'; }
+  else if (state === 'confirmed') { statusDot.classList.add('badge-fall'); statusText.textContent = '⚠️ 偵測到跌倒！'; }
+  else { statusDot.classList.add('badge-none'); statusText.textContent = '尚未啟動'; }
+}
+
+function midpoint(a, b) { return { x:(a.x+b.x)/2, y:(a.y+b.y)/2 }; }
+
+function onPoseResults(results) {
+  canvasEl.width = results.image.width;
+  canvasEl.height = results.image.height;
+  ctx.save();
+  ctx.clearRect(0,0,canvasEl.width, canvasEl.height);
+  ctx.drawImage(results.image, 0, 0, canvasEl.width, canvasEl.height);
+
+  const lm = results.poseLandmarks;
+  if (!lm) {
+    handleNoPerson();
+    ctx.restore();
+    return;
+  }
+  noPersonSince = null;
+
+  if (window.drawConnectors) {
+    window.drawConnectors(ctx, lm, window.POSE_CONNECTIONS, { color: '#2dd4bf', lineWidth: 3 });
+    window.drawLandmarks(ctx, lm, { color: '#fde047', radius: 3 });
+  }
+  ctx.restore();
+
+  const visible = (i) => lm[i] && lm[i].visibility !== undefined ? lm[i].visibility > 0.5 : true;
+  if (!visible(11) || !visible(12) || !visible(23) || !visible(24)) {
+    handleNoPerson();
+    return;
+  }
+
+  updateChestHint(lm);
+  const shoulderMid = midpoint(lm[11], lm[12]);
+  const hipMid = midpoint(lm[23], lm[24]);
+
+  // 身體傾斜角度(0=直立, 90=水平躺平)
+  const dx = hipMid.x - shoulderMid.x;
+  const dy = hipMid.y - shoulderMid.y;
+  const angle = Math.abs(Math.atan2(dx, dy) * 180 / Math.PI);
+
+  // 可見關節的邊界框寬高比
+  const visibleXs = [], visibleYs = [];
+  lm.forEach(p => { if (!p.visibility || p.visibility > 0.5) { visibleXs.push(p.x); visibleYs.push(p.y); } });
+  const w = Math.max(...visibleXs) - Math.min(...visibleXs);
+  const h = Math.max(...visibleYs) - Math.min(...visibleYs);
+  const ratio = h > 0 ? w / h : 0;
+
+  // 下墜速度(以髖部中心 y 座標變化估算)
+  const now = performance.now();
+  let velocity = 0;
+  if (prevHipY !== null && prevT !== null) {
+    const dt = (now - prevT) / 1000;
+    if (dt > 0) velocity = (hipMid.y - prevHipY) / dt;
+  }
+  prevHipY = hipMid.y;
+  prevT = now;
+  recentVelocities.push({ t: now, v: velocity });
+  recentVelocities = recentVelocities.filter(r => now - r.t < 500);
+  const maxRecentVelocity = recentVelocities.reduce((m, r) => Math.max(m, r.v), 0);
+
+  const settings = getSettings();
+  const isLyingPosture = angle > settings.angleThreshold && ratio > settings.ratioThreshold;
+  const impactDetected = maxRecentVelocity > settings.velocityThreshold;
+
+  if (debugToggle.checked) {
+    dbgAngle.textContent = angle.toFixed(1);
+    dbgRatio.textContent = ratio.toFixed(2);
+    dbgVel.textContent = maxRecentVelocity.toFixed(2);
+  }
+
+  if (fallState === 'confirmed') {
+    if (debugToggle.checked) dbgTimer.textContent = '警報中';
+    return;
+  }
+
+  if (isLyingPosture) {
+    if (suspectedSince === null) suspectedSince = now;
+    const elapsed = now - suspectedSince;
+    const requiredDuration = impactDetected ? settings.confirmDuration / 2 : settings.confirmDuration;
+    if (debugToggle.checked) dbgTimer.textContent = elapsed.toFixed(0);
+    if (elapsed >= requiredDuration) {
+      setStatus('suspected');
+      requestAlarm('fall');
+    } else {
+      setStatus('suspected');
+    }
+  } else {
+    suspectedSince = null;
+    if (debugToggle.checked) dbgTimer.textContent = '0';
+    setStatus('normal');
+  }
+}
+
+function handleNoPerson() {
+  const now = performance.now();
+  if (fallState === 'confirmed') return;
+  if (noPersonSince === null) noPersonSince = now;
+  suspectedSince = null;
+  statusText.textContent = '偵測範圍內未偵測到人員';
+  statusDot.className = 'status-dot badge-none';
+  fallState = 'normal';
+}
+
+function capturePhoto() {
+  try {
+    return canvasEl.toDataURL('image/jpeg', 0.75).split(',')[1];
+  } catch (e) {
+    console.warn('擷取照片失敗', e);
+    return null;
+  }
+}
+
+let alarmKind = null;          // null | 'fall' | 'fire' | 'health'
+let fireCooldownUntil = 0;
+let healthCooldownUntil = 0;
+
+function triggerFallAlarm() { triggerAlarm('fall'); }
+
+function triggerAlarm(kind, detail, opts) {
+  if (alarmKind === kind) return;
+  alarmKind = kind;
+  opts = opts || {};
+  const isFire = kind === 'fire';
+  const isHealth = kind === 'health';
+  const photo = opts.photo || capturePhoto();
+  const reason = opts.reason || '';
+
+  document.getElementById('alarm-icon').textContent = isFire ? '🔥' : (isHealth ? '🩺' : '🚨');
+  document.getElementById('alarm-title').textContent = isFire ? '偵測到疑似火災！' : (isHealth ? '偵測到疑似身體不適！' : '偵測到疑似跌倒！');
+  document.getElementById('alarm-person-row').classList.toggle('hidden', isFire);
+  document.getElementById('alarm-fire-row').classList.toggle('hidden', !isFire);
+  document.getElementById('alarm-health-row').classList.toggle('hidden', !isHealth);
+  const reasonEl = document.getElementById('alarm-reason');
+  reasonEl.textContent = reason ? ('🤖 Gemini 判斷：' + reason) : '';
+  reasonEl.classList.toggle('hidden', !reason);
+  notifiedText.textContent = isFire
+    ? '⚠️（模擬）已通知緊急聯絡人，請立即確認現場並撥打 119'
+    : (isHealth ? '⚠️（模擬）已通知緊急聯絡人，請立即聯絡長者確認狀況'
+                : '⚠️（模擬）已通知緊急聯絡人，請確認長者狀況');
+
+  if (isFire) {
+    document.getElementById('alarm-fire-type').textContent = detail || '失火';
+    addLog('🔥 偵測到疑似火災(' + (detail || '失火') + '),已觸發警報並嘗試推播 LINE 通知',
+           'text-orange-400 font-bold', 'fire_detected', photo, { fireType: detail || '失火', reason: reason });
+  } else if (isHealth) {
+    const person = getRecentIdentity();
+    const healthType = detail || '疑似身體不適';
+    alarmPersonEl.textContent = person;
+    document.getElementById('alarm-health-type').textContent = healthType;
+    addLog('🩺 偵測到疑似身體不適(' + person + ':' + healthType + '),已觸發警報並嘗試推播 LINE 通知',
+           'text-pink-300 font-bold', 'health_detected', photo, { person: person, healthType: healthType, reason: reason });
+  } else {
+    setStatus('confirmed');
+    const person = getRecentIdentity();
+    alarmPersonEl.textContent = person;
+    addLog('⚠️ 偵測到疑似跌倒(' + person + '),已觸發警報並嘗試推播 LINE 通知',
+           'text-red-400 font-bold', 'fall_detected', photo, { person: person, reason: reason });
+  }
+  alarmOverlay.classList.add('show');
+  ackBtn.classList.add('hidden');
+  imOkBtn.classList.remove('hidden');
+  notifiedText.classList.add('hidden');
+  lineStatusText.textContent = sheetWebAppUrl ? '📲 已送出 LINE 通知與照片…' : '⚠️ 尚未設定 Google Apps Script 網址,無法推播 LINE / 上傳照片';
+  lineStatusText.classList.remove('hidden');
+  stopSiren();
+  startSiren();
+  let count = 15;
+  countdownEl.textContent = count;
+  clearInterval(countdownTimer);
+  countdownTimer = setInterval(() => {
+    count -= 1;
+    countdownEl.textContent = count;
+    if (count <= 0) {
+      clearInterval(countdownTimer);
+      notifiedText.classList.remove('hidden');
+      imOkBtn.classList.add('hidden');
+      ackBtn.classList.remove('hidden');
+      addLog('📞（模擬）已通知緊急聯絡人', 'text-orange-300', 'notified');
+    }
+  }, 1000);
+}
+
+function dismissAlarm(reason, type) {
+  if (alarmKind === 'fire') fireCooldownUntil = performance.now() + 30000;
+  if (alarmKind === 'health') healthCooldownUntil = performance.now() + 90000;
+  alarmKind = null;
+  clearInterval(countdownTimer);
+  alarmOverlay.classList.remove('show');
+  lineStatusText.classList.add('hidden');
+  stopSiren();
+  suspectedSince = null;
+  prevHipY = null;
+  setStatus('normal');
+  addLog(reason, 'text-emerald-400', type);
+}
+
+imOkBtn.addEventListener('click', () => dismissAlarm('✅ 使用者取消警報（誤判）', 'cancelled'));
+ackBtn.addEventListener('click', () => dismissAlarm('✅ 已確認並關閉警報', 'acknowledged'));
+
+// ---- 警報聲 ----
+let audioCtx = null;
+function startSiren() {
+  if (!soundToggle.checked) return;
+  audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'sawtooth';
+  gain.gain.value = 0.15;
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start();
+  let up = true;
+  const lfo = setInterval(() => {
+    if (!audioCtx) return;
+    osc.frequency.setValueAtTime(up ? 880 : 440, audioCtx.currentTime);
+    up = !up;
+  }, 400);
+  sirenNodes = { osc, gain, lfo };
+}
+function stopSiren() {
+  if (sirenNodes) {
+    clearInterval(sirenNodes.lfo);
+    try { sirenNodes.osc.stop(); } catch(e) {}
+    sirenNodes = null;
+  }
+}
+
+// ---- 攝影機控制 ----
+let mediaStream = null;
+let poseRafId = null;
+let poseBusy = false;
+
+async function poseLoop() {
+  if (!running) return;
+  if (!poseBusy && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && pose) {
+    poseBusy = true;
+    try {
+      await pose.send({ image: videoEl });
+    } catch (e) {
+      console.warn('Pose 處理略過:', e);
+    } finally {
+      poseBusy = false;
+    }
+  }
+  poseRafId = requestAnimationFrame(poseLoop);
+}
+
+async function startCamera() {
+  startBtn.disabled = true;
+  statusText.textContent = '⏳ 正在啟動攝影機…';
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('瀏覽器不支援或目前網址（file://）被限制存取攝影機，請改用 VS Code Live Server 或 http://localhost 開啟');
+    }
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+      audio: false
+    });
+    videoEl.srcObject = mediaStream;
+    await videoEl.play();
+
+    // 先把畫面畫出來，避免模型下載期間畫面全黑
+    canvasEl.width = videoEl.videoWidth || 640;
+    canvasEl.height = videoEl.videoHeight || 480;
+    ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+
+    running = true;
+    stopBtn.disabled = false;
+    setStatus('normal');
+    addLog('🎥 攝影機已啟動,開始偵測');
+
+    if (window.Pose) {
+      pose = new Pose({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}` });
+      pose.setOptions({
+        modelComplexity: 1,
+        smoothLandmarks: true,
+        enableSegmentation: false,
+        minDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.6
+      });
+      pose.onResults(onPoseResults);
+      poseLoop();
+    } else {
+      addLog('⚠️ MediaPipe Pose 載入失敗，僅啟用火災與 Gemini 偵測', 'text-amber-400');
+    }
+
+    startFaceRecognition();
+    startFireDetection();
+    startGemini();
+  } catch (err) {
+    startBtn.disabled = false;
+    running = false;
+    const msg = err && err.name === 'NotAllowedError'
+      ? '攝影機權限被拒絕，請點擊網址列左側圖示允許使用攝影機'
+      : (err && err.name === 'NotFoundError'
+        ? '找不到攝影機裝置，請確認鏡頭已連接'
+        : (err && err.name === 'NotReadableError'
+          ? '攝影機正被其他程式（如 LINE/Zoom/相機）佔用中'
+          : (err.message || String(err))));
+    statusText.textContent = '⚠️ ' + msg;
+    addLog('攝影機啟動失敗：' + msg, 'text-red-400');
+  }
+}
+
+function stopCamera() {
+  running = false;
+  if (poseRafId) { cancelAnimationFrame(poseRafId); poseRafId = null; }
+  if (camera) { try { camera.stop(); } catch (e) {} camera = null; }
+  if (mediaStream) {
+    mediaStream.getTracks().forEach(t => t.stop());
+    mediaStream = null;
+  }
+  videoEl.srcObject = null;
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  setStatus('none');
+  stopFaceRecognition();
+  stopFireDetection();
+  stopGemini();
+  addLog('⏹️ 攝影機已停止');
+}
+
+startBtn.addEventListener('click', startCamera);
+stopBtn.addEventListener('click', stopCamera);
+testBtn.addEventListener('click', () => triggerFallAlarm());
+debugToggle.addEventListener('change', () => {
+  debugPanel.style.display = debugToggle.checked ? 'block' : 'none';
+});
+
+// ================= 人臉辨識(face-api.js) =================
+const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/model/';
+const FACE_STORAGE_KEY = 'fallDetectFaceUsers';
+const SAMPLES_NEEDED = 3;
+const IDENTITY_HOLD_MS = 60000;
+
+const faceToggle = document.getElementById('face-toggle');
+const faceStatusEl = document.getElementById('face-status');
+const regNameInput = document.getElementById('reg-name');
+const regBtn = document.getElementById('reg-btn');
+const faceThrSlider = document.getElementById('face-thr');
+const faceThrLabel = document.getElementById('face-thr-label');
+const faceListEl = document.getElementById('face-list');
+const faceOverlayEl = document.getElementById('face-overlay');
+const identityTextEl = document.getElementById('identity-text');
+const alarmPersonEl = document.getElementById('alarm-person');
+
+let faceModelsLoaded = false;
+let faceModelsLoading = null;
+let faceUsers = {};
+let faceTimer = null;
+let faceBusy = false;
+let recentIdentity = { name: null, t: 0 };
+let registering = null;
+
+function setFaceStatus(text, cls) {
+  faceStatusEl.textContent = text;
+  faceStatusEl.className = 'text-xs mt-2 ' + (cls || 'text-gray-400');
+}
+
+function getRecentIdentity() {
+  if (recentIdentity.name && performance.now() - recentIdentity.t < IDENTITY_HOLD_MS) return recentIdentity.name;
+  return '未辨識';
+}
+
+function serializeUsers() {
+  const out = {};
+  Object.keys(faceUsers).forEach(n => {
+    out[n] = faceUsers[n].map(d => Array.from(d, v => Math.round(v * 10000) / 10000));
+  });
+  return out;
+}
+function saveFaceUsersLocal() {
+  try { localStorage.setItem(FACE_STORAGE_KEY, JSON.stringify(serializeUsers())); } catch (e) {}
+}
+function loadFaceUsersLocal() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(FACE_STORAGE_KEY) || '{}');
+    Object.keys(raw).forEach(n => { faceUsers[n] = raw[n].map(a => Float32Array.from(a)); });
+  } catch (e) {}
+}
+
+function renderFaceList() {
+  faceListEl.innerHTML = '';
+  const names = Object.keys(faceUsers);
+  if (!names.length) {
+    const p = document.createElement('p');
+    p.className = 'text-gray-500 text-sm';
+    p.textContent = '尚無註冊使用者';
+    faceListEl.appendChild(p);
+    return;
+  }
+  names.forEach(name => {
+    const row = document.createElement('div');
+    row.className = 'flex items-center justify-between bg-gray-900 rounded px-2 py-1.5';
+    const info = document.createElement('div');
+    const nameEl = document.createElement('div');
+    nameEl.className = 'text-sm font-bold';
+    nameEl.textContent = name;
+    const sub = document.createElement('div');
+    sub.className = 'text-xs text-gray-400';
+    sub.textContent = faceUsers[name].length + ' 組特徵';
+    info.appendChild(nameEl);
+    info.appendChild(sub);
+    const del = document.createElement('button');
+    del.className = 'bg-red-700 hover:bg-red-600 text-xs font-bold px-2.5 py-1 rounded';
+    del.textContent = '刪除';
+    del.addEventListener('click', () => deleteFaceUser(name));
+    row.appendChild(info);
+    row.appendChild(del);
+    faceListEl.appendChild(row);
+  });
+}
+
+function deleteFaceUser(name) {
+  if (!confirm('確定要刪除使用者「' + name + '」的臉部資料嗎?')) return;
+  delete faceUsers[name];
+  saveFaceUsersLocal();
+  renderFaceList();
+  postToScript({ type: 'face_delete', name: name, time: new Date().toLocaleString('zh-TW', {hour12:false}) });
+  addLog('🗑️ 已刪除使用者:' + name, 'text-gray-300');
+}
+
+function syncFaceToSheet(name) {
+  postToScript({
+    type: 'face_register',
+    name: name,
+    time: new Date().toLocaleString('zh-TW', {hour12:false}),
+    descriptors: serializeUsers()[name]
+  });
+}
+
+async function loadFacesFromSheet() {
+  if (!sheetWebAppUrl) return;
+  try {
+    const sep = sheetWebAppUrl.indexOf('?') === -1 ? '?' : '&';
+    const res = await fetch(sheetWebAppUrl + sep + 'action=list_faces');
+    const json = await res.json();
+    if (json.status === 'ok' && Array.isArray(json.users)) {
+      json.users.forEach(u => {
+        if (u.name && Array.isArray(u.descriptors) && u.descriptors.length) {
+          faceUsers[u.name] = u.descriptors.map(a => Float32Array.from(a));
+        }
+      });
+      saveFaceUsersLocal();
+      renderFaceList();
+      if (!registering) setFaceStatus('☁️ 已從 Google Sheet 載入 ' + json.users.length + ' 位使用者', 'text-emerald-400');
+    }
+  } catch (err) {
+    console.warn('從 Google Sheet 載入人臉資料失敗', err);
+    if (!registering) setFaceStatus('⚠️ 無法從 Google Sheet 載入,改用本機資料', 'text-amber-400');
+  }
+}
+
+function loadFaceModels() {
+  if (faceModelsLoaded) return Promise.resolve(true);
+  if (faceModelsLoading) return faceModelsLoading;
+  if (!window.faceapi) {
+    setFaceStatus('⚠️ face-api 載入失敗,請檢查網路連線', 'text-red-400');
+    return Promise.resolve(false);
+  }
+  setFaceStatus('⏳ 正在載入人臉辨識模型…', 'text-amber-400');
+  faceModelsLoading = Promise.all([
+    faceapi.nets.tinyFaceDetector.loadFromUri(FACE_MODEL_URL),
+    faceapi.nets.faceLandmark68TinyNet.loadFromUri(FACE_MODEL_URL),
+    faceapi.nets.faceRecognitionNet.loadFromUri(FACE_MODEL_URL)
+  ]).then(() => {
+    faceModelsLoaded = true;
+    if (!registering) setFaceStatus('✅ 人臉辨識就緒', 'text-emerald-400');
+    return true;
+  }).catch(err => {
+    faceModelsLoading = null;
+    setFaceStatus('⚠️ 模型載入失敗:' + err.message, 'text-red-400');
+    return false;
+  });
+  return faceModelsLoading;
+}
+
+function matchFace(desc, thr) {
+  let best = { name: null, dist: Infinity };
+  Object.keys(faceUsers).forEach(name => {
+    faceUsers[name].forEach(ref => {
+      const d = faceapi.euclideanDistance(desc, ref);
+      if (d < best.dist) best = { name: name, dist: d };
+    });
+  });
+  return best.dist <= thr ? best : { name: null, dist: best.dist };
+}
+
+function renderFaces(faces) {
+  faceOverlayEl.innerHTML = '';
+  const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+  if (!vw || !vh) return;
+  faces.forEach(f => {
+    const color = f.name ? '#34d399' : '#fbbf24';
+    const box = document.createElement('div');
+    box.style.cssText = 'position:absolute;border:2px solid ' + color + ';border-radius:6px;' +
+      'left:' + ((1 - (f.x + f.w) / vw) * 100) + '%;' +
+      'top:' + (f.y / vh * 100) + '%;' +
+      'width:' + (f.w / vw * 100) + '%;' +
+      'height:' + (f.h / vh * 100) + '%;';
+    const label = document.createElement('div');
+    label.textContent = f.name ? (f.name + '  ' + Math.round(Math.max(0, 1 - f.dist) * 100) + '%') : '未知';
+    label.style.cssText = 'position:absolute;left:-2px;bottom:100%;background:' + color +
+      ';color:#000;font-size:12px;font-weight:700;padding:1px 6px;border-radius:4px 4px 0 0;white-space:nowrap;';
+    box.appendChild(label);
+    faceOverlayEl.appendChild(box);
+  });
+}
+
+function updateIdentityLabel(known) {
+  const recent = getRecentIdentity();
+  if (known) identityTextEl.textContent = known.name;
+  else if (recent !== '未辨識') identityTextEl.textContent = recent + '(稍早)';
+  else identityTextEl.textContent = '未辨識';
+}
+
+function startRegistration() {
+  const name = regNameInput.value.trim();
+  if (!name) { setFaceStatus('請先輸入姓名', 'text-amber-400'); regNameInput.focus(); return; }
+  if (!running) { setFaceStatus('請先按「啟動攝影機」再註冊', 'text-amber-400'); return; }
+  if (!faceModelsLoaded) { setFaceStatus('模型仍在載入,請稍候再試', 'text-amber-400'); return; }
+  if (faceUsers[name] && !confirm('「' + name + '」已存在,要覆蓋重新註冊嗎?')) return;
+  registering = { name: name, samples: [], lastAt: 0, startedAt: performance.now() };
+  regBtn.disabled = true;
+  setFaceStatus('📷 註冊中:請正對鏡頭(0/' + SAMPLES_NEEDED + ')', 'text-teal-300');
+}
+
+function finishRegistration(ok, msg) {
+  const reg = registering;
+  registering = null;
+  regBtn.disabled = false;
+  if (ok) {
+    faceUsers[reg.name] = reg.samples;
+    saveFaceUsersLocal();
+    renderFaceList();
+    syncFaceToSheet(reg.name);
+    addLog('👤 已註冊使用者:' + reg.name, 'text-teal-300');
+    setFaceStatus('✅ 已註冊「' + reg.name + '」', 'text-emerald-400');
+    regNameInput.value = '';
+  } else {
+    setFaceStatus('⚠️ ' + (msg || '註冊失敗'), 'text-amber-400');
+  }
+}
+
+function handleRegistration(dets) {
+  if (!registering) return;
+  const now = performance.now();
+  const n = registering.samples.length;
+  if (now - registering.startedAt > 25000) { finishRegistration(false, '註冊逾時,請重新操作'); return; }
+  if (dets.length === 0) { setFaceStatus('📷 註冊中:看不到臉,請正對鏡頭(' + n + '/' + SAMPLES_NEEDED + ')', 'text-teal-300'); return; }
+  if (dets.length > 1) { setFaceStatus('📷 註冊中:畫面中請只留一個人', 'text-amber-400'); return; }
+  if (dets[0].detection.box.width < videoEl.videoWidth * 0.15) { setFaceStatus('📷 註冊中:請靠近鏡頭一點', 'text-amber-400'); return; }
+  if (now - registering.lastAt < 700) return;
+  registering.samples.push(Float32Array.from(dets[0].descriptor));
+  registering.lastAt = now;
+  const got = registering.samples.length;
+  if (got >= SAMPLES_NEEDED) finishRegistration(true);
+  else setFaceStatus('📷 註冊中:已擷取 ' + got + '/' + SAMPLES_NEEDED + ',請稍微轉動頭部', 'text-teal-300');
+}
+
+async function faceTick() {
+  if (!running || faceBusy || !faceModelsLoaded) return;
+  if (!faceToggle.checked && !registering) return;
+  if (videoEl.readyState < 2 || !videoEl.videoWidth) return;
+  faceBusy = true;
+  try {
+    const dets = await faceapi
+      .detectAllFaces(videoEl, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 }))
+      .withFaceLandmarks(true)
+      .withFaceDescriptors();
+    handleRegistration(dets);
+    const thr = Number(faceThrSlider.value);
+    const faces = dets.map(d => {
+      const m = matchFace(d.descriptor, thr);
+      const b = d.detection.box;
+      return { x: b.x, y: b.y, w: b.width, h: b.height, name: m.name, dist: m.dist };
+    });
+    const known = faces.filter(f => f.name).sort((a, b) => a.dist - b.dist)[0];
+    if (known) recentIdentity = { name: known.name, t: performance.now() };
+    renderFaces(faces);
+    updateIdentityLabel(known);
+  } catch (err) {
+    console.warn('人臉辨識錯誤', err);
+  } finally {
+    faceBusy = false;
+  }
+}
+
+async function startFaceRecognition() {
+  const ok = await loadFaceModels();
+  if (!ok || !running) return;
+  loadFacesFromSheet();
+  clearInterval(faceTimer);
+  faceTimer = setInterval(faceTick, 600);
+}
+
+function stopFaceRecognition() {
+  clearInterval(faceTimer);
+  faceTimer = null;
+  registering = null;
+  regBtn.disabled = false;
+  faceOverlayEl.innerHTML = '';
+  identityTextEl.textContent = '未辨識';
+}
+
+regBtn.addEventListener('click', startRegistration);
+regNameInput.addEventListener('keydown', e => { if (e.key === 'Enter') startRegistration(); });
+faceThrSlider.addEventListener('input', () => { faceThrLabel.textContent = Number(faceThrSlider.value).toFixed(2); });
+faceToggle.addEventListener('change', () => {
+  if (!faceToggle.checked) { faceOverlayEl.innerHTML = ''; identityTextEl.textContent = '未辨識'; }
+});
+saveSheetBtn.addEventListener('click', loadFacesFromSheet);
+
+loadFaceUsersLocal();
+renderFaceList();
+loadFacesFromSheet();
+
+// ================= 火災偵測(火焰顏色 + 閃爍 + 電線火花) =================
+const FIRE_ZONES_KEY = 'fallDetectFireZones';
+const FIRE_SENS_KEY = 'fallDetectFireSens';
+const FW = 160, FH = 120;
+const FIRE_WINDOW = 10;
+const FIRE_INTERVAL = 250;
+const FIRE_LABELS = { all: '失火', gas: '瓦斯爐起火', wire: '電線走火' };
+
+const fireToggle = document.getElementById('fire-toggle');
+const fireStatusEl = document.getElementById('fire-status');
+const fireSens = document.getElementById('fire-sens');
+const fireSensLabel = document.getElementById('fire-sens-label');
+const fireOverlayEl = document.getElementById('fire-overlay');
+const fireChip = document.getElementById('fire-chip');
+const zoneListEl = document.getElementById('zone-list');
+const zoneGasBtn = document.getElementById('zone-gas-btn');
+const zoneWireBtn = document.getElementById('zone-wire-btn');
+const fireTestBtn = document.getElementById('fire-test-btn');
+
+const fireCanvas = document.createElement('canvas');
+fireCanvas.width = FW; fireCanvas.height = FH;
+const fctx = fireCanvas.getContext('2d', { willReadFrequently: true });
+
+let fireTimer = null;
+let fireZones = [];
+let prevMask = new Uint8Array(FW * FH);
+let havePrevMask = false;
+let areaState = {};
+let drawingZoneType = null;
+let dragStart = null;
+let previewEl = null;
+
+function setFireStatus(text, cls) {
+  fireStatusEl.textContent = text;
+  fireStatusEl.className = 'text-xs mt-1 ' + (cls || 'text-gray-400');
+}
+
+function getFireParams() {
+  const s = Number(fireSens.value);
+  return {
+    hitsNeeded: 8 - s,
+    minFlick: 0.30 - s * 0.03,
+    minPxAll: 90 - s * 10,
+    minPxZone: 40 - s * 5,
+    sparkJump: 30 - s * 4
+  };
+}
+
+function rectStyle(x, y, w, h) {
+  return 'left:' + ((1 - (x + w)) * 100) + '%;top:' + (y * 100) + '%;width:' + (w * 100) + '%;height:' + (h * 100) + '%;';
+}
+
+function renderFireOverlay(boxes) {
+  fireOverlayEl.querySelectorAll('.fz').forEach(n => n.remove());
+  fireZones.forEach(z => {
+    const c = z.type === 'gas' ? '#38bdf8' : '#c084fc';
+    const el = document.createElement('div');
+    el.className = 'fz';
+    el.style.cssText = 'position:absolute;border:2px dashed ' + c + ';border-radius:4px;' + rectStyle(z.x, z.y, z.w, z.h);
+    const lb = document.createElement('div');
+    lb.textContent = z.name;
+    lb.style.cssText = 'position:absolute;left:-2px;top:100%;background:' + c + ';color:#000;font-size:11px;font-weight:700;padding:0 5px;border-radius:0 0 4px 4px;white-space:nowrap;';
+    el.appendChild(lb);
+    fireOverlayEl.appendChild(el);
+  });
+  (boxes || []).forEach(b => {
+    const el = document.createElement('div');
+    el.className = 'fz';
+    el.style.cssText = 'position:absolute;border:2px solid #ef4444;border-radius:4px;' + rectStyle(b.x, b.y, b.w, b.h);
+    const lb = document.createElement('div');
+    lb.textContent = b.label;
+    lb.style.cssText = 'position:absolute;left:-2px;bottom:100%;background:#ef4444;color:#fff;font-size:11px;font-weight:700;padding:0 5px;border-radius:4px 4px 0 0;white-space:nowrap;';
+    el.appendChild(lb);
+    fireOverlayEl.appendChild(el);
+  });
+}
+
+function saveFireZones() {
+  try { localStorage.setItem(FIRE_ZONES_KEY, JSON.stringify(fireZones)); } catch (e) {}
+}
+function loadFireZones() {
+  try { fireZones = JSON.parse(localStorage.getItem(FIRE_ZONES_KEY) || '[]'); } catch (e) { fireZones = []; }
+  const s = localStorage.getItem(FIRE_SENS_KEY);
+  if (s) { fireSens.value = s; fireSensLabel.textContent = s; }
+}
+function renderZoneList() {
+  zoneListEl.innerHTML = '';
+  fireZones.forEach(z => {
+    const row = document.createElement('div');
+    row.className = 'flex items-center justify-between bg-gray-900 rounded px-2 py-1';
+    const label = document.createElement('span');
+    label.className = 'text-sm';
+    label.textContent = (z.type === 'gas' ? '🔵 ' : '🟣 ') + z.name;
+    const del = document.createElement('button');
+    del.className = 'bg-red-700 hover:bg-red-600 text-xs font-bold px-2 py-0.5 rounded';
+    del.textContent = '刪除';
+    del.addEventListener('click', () => {
+      fireZones = fireZones.filter(v => v.id !== z.id);
+      delete areaState[z.id];
+      saveFireZones(); renderZoneList(); renderFireOverlay([]);
+    });
+    row.appendChild(label);
+    row.appendChild(del);
+    zoneListEl.appendChild(row);
+  });
+}
+
+function pointFromEvent(e) {
+  const r = fireOverlayEl.getBoundingClientRect();
+  const x = 1 - (e.clientX - r.left) / r.width;
+  const y = (e.clientY - r.top) / r.height;
+  return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
+}
+function startZoneDrawing(type) {
+  if (drawingZoneType === type) { cancelZoneDrawing(); return; }
+  if (!running) { setFireStatus('請先啟動攝影機,再框選區域', 'text-amber-400'); return; }
+  drawingZoneType = type;
+  fireOverlayEl.style.pointerEvents = 'auto';
+  fireOverlayEl.style.cursor = 'crosshair';
+  fireOverlayEl.style.touchAction = 'none';
+  setFireStatus('請在畫面上拖曳框出' + (type === 'gas' ? '瓦斯爐' : '電線/插座') + '區域(再按一次按鈕可取消)', 'text-teal-300');
+}
+function cancelZoneDrawing() {
+  drawingZoneType = null;
+  dragStart = null;
+  fireOverlayEl.style.pointerEvents = 'none';
+  fireOverlayEl.style.cursor = '';
+  if (previewEl) { previewEl.remove(); previewEl = null; }
+  setFireStatus(running ? '🔥 監控中' : '啟動攝影機後開始監控');
+}
+fireOverlayEl.addEventListener('pointerdown', e => {
+  if (!drawingZoneType) return;
+  dragStart = pointFromEvent(e);
+  fireOverlayEl.setPointerCapture(e.pointerId);
+  if (!previewEl) {
+    previewEl = document.createElement('div');
+    previewEl.style.cssText = 'position:absolute;border:2px dashed #fde047;background:rgba(253,224,71,.15);';
+    fireOverlayEl.appendChild(previewEl);
+  }
+  e.preventDefault();
+});
+fireOverlayEl.addEventListener('pointermove', e => {
+  if (!drawingZoneType || !dragStart || !previewEl) return;
+  const p = pointFromEvent(e);
+  const x = Math.min(dragStart.x, p.x), y = Math.min(dragStart.y, p.y);
+  previewEl.style.cssText = 'position:absolute;border:2px dashed #fde047;background:rgba(253,224,71,.15);' +
+    rectStyle(x, y, Math.abs(p.x - dragStart.x), Math.abs(p.y - dragStart.y));
+});
+fireOverlayEl.addEventListener('pointerup', e => {
+  if (!drawingZoneType || !dragStart) return;
+  const p = pointFromEvent(e);
+  const x = Math.min(dragStart.x, p.x), y = Math.min(dragStart.y, p.y);
+  const w = Math.abs(p.x - dragStart.x), h = Math.abs(p.y - dragStart.y);
+  const type = drawingZoneType;
+  cancelZoneDrawing();
+  if (w < 0.03 || h < 0.03) { setFireStatus('框選範圍太小,請重新框選', 'text-amber-400'); return; }
+  const count = fireZones.filter(z => z.type === type).length + 1;
+  fireZones.push({ id: 'z' + Date.now(), name: (type === 'gas' ? '瓦斯爐' : '電線') + count, type: type, x: x, y: y, w: w, h: h });
+  saveFireZones(); renderZoneList(); renderFireOverlay([]);
+  addLog('🔥 已新增監控區域:' + fireZones[fireZones.length - 1].name, 'text-teal-300');
+});
+
+function analyzeFire() {
+  if (!running || !fireToggle.checked || videoEl.readyState < 2 || !videoEl.videoWidth) return;
+
+  fctx.drawImage(videoEl, 0, 0, FW, FH);
+  const px = fctx.getImageData(0, 0, FW, FH).data;
+  const mask = new Uint8Array(FW * FH);
+  const bright = new Uint8Array(FW * FH);
+  for (let i = 0, p = 0; i < px.length; i += 4, p++) {
+    const r = px[i], g = px[i + 1], b = px[i + 2];
+    const max = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    if (max < 200) continue;
+    if (r >= 235 && g >= 190) bright[p] = 1;
+    const min = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    if ((max - min) / max < 0.55) continue;
+    if (r >= g && g >= b) mask[p] = 1;
+  }
+
+  if (!havePrevMask) { prevMask = mask; havePrevMask = true; return; }
+
+  const params = getFireParams();
+  const now = performance.now();
+  const areas = [{ key: 'all', type: 'all', x0: 0, y0: 0, x1: FW, y1: FH }].concat(fireZones.map(z => ({
+    key: z.id, type: z.type,
+    x0: Math.max(0, Math.floor(z.x * FW)), y0: Math.max(0, Math.floor(z.y * FH)),
+    x1: Math.min(FW, Math.ceil((z.x + z.w) * FW)), y1: Math.min(FH, Math.ceil((z.y + z.h) * FH))
+  })));
+
+  const boxes = [];
+  const candidates = [];
+  let maxHits = 0;
+
+  areas.forEach(a => {
+    let flame = 0, prevFlame = 0, xor = 0, br = 0;
+    let minX = FW, minY = FH, maxX = -1, maxY = -1;
+    for (let y = a.y0; y < a.y1; y++) {
+      for (let x = a.x0; x < a.x1; x++) {
+        const p = y * FW + x;
+        const m = mask[p], pm = prevMask[p];
+        if (m) { flame++; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
+        if (pm) prevFlame++;
+        if (m !== pm) xor++;
+        if (bright[p]) br++;
+      }
+    }
+    const st = areaState[a.key] || (areaState[a.key] = { hits: [], sparks: [], prevBright: 0 });
+    const areaPx = Math.max(1, (a.x1 - a.x0) * (a.y1 - a.y0));
+    const minPx = a.type === 'all' ? params.minPxAll : (a.type === 'gas' ? params.minPxZone * 1.5 : params.minPxZone);
+    const flick = xor / ((flame + prevFlame) / 2 + 1);
+    const hit = flame >= minPx && flame / areaPx <= 0.35 && flick >= params.minFlick;
+
+    st.hits.push(hit ? 1 : 0);
+    if (st.hits.length > FIRE_WINDOW) st.hits.shift();
+    const hitCount = st.hits.reduce((s, v) => s + v, 0);
+    if (hitCount > maxHits) maxHits = hitCount;
+
+    let sparkNow = false;
+    if (a.type === 'wire') {
+      if (br - st.prevBright >= params.sparkJump && br >= 12) { st.sparks.push(now); sparkNow = true; }
+      st.sparks = st.sparks.filter(t => now - t <= 3000);
+    }
+    st.prevBright = br;
+
+    if (hit && maxX >= 0) {
+      boxes.push({ x: minX / FW, y: minY / FH, w: (maxX - minX + 1) / FW, h: (maxY - minY + 1) / FH, label: '疑似火焰' });
+    } else if (sparkNow) {
+      boxes.push({ x: a.x0 / FW, y: a.y0 / FH, w: (a.x1 - a.x0) / FW, h: (a.y1 - a.y0) / FH, label: '火花' });
+    }
+
+    if (hitCount >= params.hitsNeeded) candidates.push({ type: a.type });
+    else if (a.type === 'wire' && st.sparks.length >= 3) candidates.push({ type: 'wire' });
+  });
+
+  prevMask = mask;
+  renderFireOverlay(boxes);
+  fireChip.textContent = maxHits > 0
+    ? '🔥 疑似火焰 ' + maxHits + '/' + params.hitsNeeded
+    : '🔥 火災偵測:監控中';
+
+  if (!candidates.length) return;
+  if (alarmKind === 'fire' || now < fireCooldownUntil) return;
+  const chosen = candidates.find(c => c.type !== 'all') || candidates[0];
+  areaState = {};
+  requestAlarm('fire', FIRE_LABELS[chosen.type]);
+}
+
+function startFireDetection() {
+  clearInterval(fireTimer);
+  havePrevMask = false;
+  areaState = {};
+  fireTimer = setInterval(analyzeFire, FIRE_INTERVAL);
+  if (!drawingZoneType) setFireStatus('🔥 監控中');
+  fireChip.textContent = '🔥 火災偵測:監控中';
+}
+function stopFireDetection() {
+  clearInterval(fireTimer);
+  fireTimer = null;
+  cancelZoneDrawing();
+  renderFireOverlay([]);
+  fireChip.textContent = '🔥 火災偵測:未啟動';
+}
+
+zoneGasBtn.addEventListener('click', () => startZoneDrawing('gas'));
+zoneWireBtn.addEventListener('click', () => startZoneDrawing('wire'));
+fireTestBtn.addEventListener('click', () => triggerAlarm('fire', '失火（測試）'));
+fireSens.addEventListener('input', () => {
+  fireSensLabel.textContent = fireSens.value;
+  try { localStorage.setItem(FIRE_SENS_KEY, fireSens.value); } catch (e) {}
+});
+fireToggle.addEventListener('change', () => {
+  if (!fireToggle.checked) { fireChip.textContent = '🔥 火災偵測:已關閉'; renderFireOverlay([]); }
+  else { havePrevMask = false; areaState = {}; fireChip.textContent = '🔥 火災偵測:監控中'; }
+});
+
+loadFireZones();
+renderZoneList();
+renderFireOverlay([]);
+
+// ================= Gemini 視覺分析(經 Apps Script 呼叫,金鑰不放在網頁) =================
+const GEMINI_ON_KEY = 'fallDetectGeminiOn';
+const GEMINI_INT_KEY = 'fallDetectGeminiInterval';
+const GEMINI_COUNT_KEY = 'fallDetectGeminiCount';
+const GEMINI_MIN_GAP_MS = 4000;
+const GEMINI_TIMEOUT_MS = 30000;
+const CONFIDENCE_MIN = 0.5;
+const DENY_MS = { fall: 45000, fire: 30000, health: 90000 };
+const KIND_LABEL = { fall: '跌倒', fire: '火災', health: '身體不適' };
+const HEALTH_LABEL = '疑似心悸/胸痛(手按胸口、表情痛苦)';
+
+const geminiToggle = document.getElementById('gemini-toggle');
+const geminiStatusEl = document.getElementById('gemini-status');
+const geminiIntervalSel = document.getElementById('gemini-interval');
+const geminiNowBtn = document.getElementById('gemini-now-btn');
+const healthTestBtn = document.getElementById('health-test-btn');
+const geminiResultEl = document.getElementById('gemini-result');
+const geminiCountEl = document.getElementById('gemini-count');
+
+const geminiCanvas = document.createElement('canvas');
+let geminiScanTimer = null;
+let geminiBusy = false;
+let lastGeminiAt = 0;
+let chestSince = null;
+const verifying = {};
+const denyUntil = { fall: 0, fire: 0, health: 0 };
+
+function setGeminiStatus(text, cls) {
+  geminiStatusEl.textContent = text;
+  geminiStatusEl.className = 'text-xs mt-1 ' + (cls || 'text-gray-400');
+}
+function refreshGeminiIdleStatus() {
+  if (!geminiToggle.checked) setGeminiStatus('未啟用(本機偵測仍在運作)');
+  else if (!sheetWebAppUrl) setGeminiStatus('⚠️ 請先在下方設定 Google Apps Script 網址', 'text-amber-400');
+  else if (!running) setGeminiStatus('已啟用,啟動攝影機後開始分析', 'text-emerald-400');
+  else setGeminiStatus('✅ 已啟用', 'text-emerald-400');
+}
+
+function todayStr() { const d = new Date(); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
+function loadGeminiCount() {
+  try { const o = JSON.parse(localStorage.getItem(GEMINI_COUNT_KEY) || '{}'); return o.date === todayStr() ? (o.n || 0) : 0; } catch (e) { return 0; }
+}
+function bumpGeminiCount() {
+  const n = loadGeminiCount() + 1;
+  try { localStorage.setItem(GEMINI_COUNT_KEY, JSON.stringify({ date: todayStr(), n: n })); } catch (e) {}
+  geminiCountEl.textContent = '今日已分析 ' + n + ' 次(本機估算)';
+}
+
+function captureFrameForGemini() {
+  if (!videoEl.videoWidth) return null;
+  const scale = Math.min(1, 640 / videoEl.videoWidth);
+  geminiCanvas.width = Math.round(videoEl.videoWidth * scale);
+  geminiCanvas.height = Math.round(videoEl.videoHeight * scale);
+  geminiCanvas.getContext('2d').drawImage(videoEl, 0, 0, geminiCanvas.width, geminiCanvas.height);
+  try { return geminiCanvas.toDataURL('image/jpeg', 0.7).split(',')[1]; } catch (e) { return null; }
+}
+
+async function analyzeWithGemini(hint) {
+  if (!sheetWebAppUrl) return { ok: false, error: '尚未設定 Apps Script 網址' };
+  const frame = captureFrameForGemini();
+  if (!frame) return { ok: false, error: '無法擷取畫面' };
+  const wait = GEMINI_MIN_GAP_MS - (performance.now() - lastGeminiAt);
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  lastGeminiAt = performance.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), GEMINI_TIMEOUT_MS);
+  try {
+    const res = await fetch(sheetWebAppUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action: 'analyze', image: frame, hint: hint || '', person: getRecentIdentity() }),
+      signal: ctrl.signal
+    });
+    const json = await res.json();
+    bumpGeminiCount();
+    if (json.status !== 'ok' || !json.result) return { ok: false, error: json.message || '分析失敗', photo: frame };
+    return { ok: true, result: json.result, photo: frame };
+  } catch (err) {
+    return { ok: false, error: err.name === 'AbortError' ? '逾時' : (err.message || '連線失敗'), photo: frame };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function confirmedKinds(r) {
+  const out = [];
+  if (r.fire && Number(r.fire_confidence) >= CONFIDENCE_MIN) out.push('fire');
+  if (r.fall && Number(r.fall_confidence) >= CONFIDENCE_MIN) out.push('fall');
+  if (r.distress && Number(r.distress_confidence) >= CONFIDENCE_MIN) out.push('health');
+  return out;
+}
+
+function renderGeminiResult(r) {
+  const yn = (b, c) => (b ? '是' : '否') + '(' + (Number(c) || 0).toFixed(2) + ')';
+  geminiResultEl.textContent = '跌倒:' + yn(r.fall, r.fall_confidence) + ' ｜ 火災:' + yn(r.fire, r.fire_confidence) +
+    (r.fire && r.fire_type && r.fire_type !== '無' ? '[' + r.fire_type + ']' : '') +
+    ' ｜ 不適:' + yn(r.distress, r.distress_confidence) + '\n' + (r.summary || '');
+  geminiResultEl.style.whiteSpace = 'pre-wrap';
+  geminiResultEl.classList.remove('hidden');
+}
+
+function detailFor(kind, r, requestedKind, requestedDetail) {
+  if (kind === 'health') return HEALTH_LABEL;
+  if (kind === 'fire') {
+    if (requestedKind === 'fire' && requestedDetail) return requestedDetail;
+    return ['失火', '瓦斯爐起火', '電線走火'].indexOf(r.fire_type) !== -1 ? r.fire_type : '失火';
+  }
+  return undefined;
+}
+
+function triggerConfirmed(kinds, res, requestedKind, requestedDetail) {
+  const now = performance.now();
+  ['health', 'fall', 'fire'].forEach(kind => {
+    if (kinds.indexOf(kind) === -1) return;
+    if (alarmKind === kind) return;
+    if (kind === 'fire' && now < fireCooldownUntil) return;
+    if (kind === 'health' && now < healthCooldownUntil) return;
+    triggerAlarm(kind, detailFor(kind, res.result, requestedKind, requestedDetail), { photo: res.photo, reason: res.result.summary });
+  });
+}
+
+async function requestAlarm(kind, detail) {
+  const now = performance.now();
+  if (alarmKind === kind || verifying[kind] || now < denyUntil[kind]) return;
+  if (kind === 'health' && now < healthCooldownUntil) return;
+  const geminiOn = geminiToggle.checked && !!sheetWebAppUrl && running;
+  if (!geminiOn) {
+    if (kind !== 'health') triggerAlarm(kind, detail);
+    return;
+  }
+  verifying[kind] = true;
+  setGeminiStatus('🤖 本機偵測到疑似' + KIND_LABEL[kind] + ',Gemini 複核中…', 'text-indigo-300');
+  try {
+    const res = await analyzeWithGemini('本機偵測:疑似' + KIND_LABEL[kind]);
+    if (!res.ok) {
+      addLog('⚠️ Gemini 複核失敗(' + res.error + ')' + (kind === 'health' ? '' : ',改採本機判斷'), 'text-amber-300');
+      setGeminiStatus('⚠️ Gemini 複核失敗:' + res.error, 'text-amber-400');
+      if (kind !== 'health') triggerAlarm(kind, detail, { photo: res.photo });
+      else denyUntil.health = performance.now() + 30000;
+      return;
+    }
+    renderGeminiResult(res.result);
+    const kinds = confirmedKinds(res.result);
+    if (kinds.length) {
+      triggerConfirmed(kinds, res, kind, detail);
+      setGeminiStatus('🤖 Gemini 已確認:' + kinds.map(k => KIND_LABEL[k]).join('、'), 'text-red-300');
+    } else {
+      denyUntil[kind] = performance.now() + DENY_MS[kind];
+      addLog('🤖 Gemini 複核:未確認' + KIND_LABEL[kind] + '(' + (res.result.summary || '無說明') + ')', 'text-gray-300');
+      setGeminiStatus('🤖 Gemini 複核:未確認' + KIND_LABEL[kind] + ',已忽略', 'text-emerald-400');
+      if (kind === 'fall') suspectedSince = null;
+    }
+  } finally {
+    verifying[kind] = false;
+  }
+}
+
+async function runGeminiScan(source) {
+  if (geminiBusy) return;
+  geminiBusy = true;
+  setGeminiStatus('🤖 Gemini 分析中…', 'text-indigo-300');
+  try {
+    const res = await analyzeWithGemini(source === 'manual' ? '手動分析' : '定時巡檢');
+    if (!res.ok) { setGeminiStatus('⚠️ Gemini 分析失敗:' + res.error, 'text-amber-400'); return; }
+    renderGeminiResult(res.result);
+    const kinds = confirmedKinds(res.result);
+    const t = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+    if (kinds.length) {
+      triggerConfirmed(kinds, res, null, null);
+      setGeminiStatus('🤖 ' + t + ' 發現:' + kinds.map(k => KIND_LABEL[k]).join('、'), 'text-red-300');
+    } else {
+      setGeminiStatus('✅ ' + t + ' 分析:未發現異常', 'text-emerald-400');
+    }
+  } finally {
+    geminiBusy = false;
+  }
+}
+function geminiScanTick() {
+  if (!running || !geminiToggle.checked || !sheetWebAppUrl || geminiBusy || alarmKind) return;
+  runGeminiScan('scan');
+}
+function restartGeminiScan() {
+  clearInterval(geminiScanTimer);
+  geminiScanTimer = null;
+  const sec = Number(geminiIntervalSel.value);
+  if (running && geminiToggle.checked && sheetWebAppUrl && sec > 0) {
+    geminiScanTimer = setInterval(geminiScanTick, sec * 1000);
+  }
+  refreshGeminiIdleStatus();
+  if (running && geminiToggle.checked && sheetWebAppUrl && !geminiBusy && !alarmKind) {
+    setTimeout(() => {
+      if (running && geminiToggle.checked && sheetWebAppUrl && !geminiBusy && !alarmKind) runGeminiScan('scan');
+    }, 250);
+  }
+}
+function startGemini() { restartGeminiScan(); }
+function stopGemini() { clearInterval(geminiScanTimer); geminiScanTimer = null; refreshGeminiIdleStatus(); }
+
+function handOnChest(lm) {
+  const vis = i => lm[i] && (lm[i].visibility === undefined || lm[i].visibility > 0.5);
+  if (!vis(11) || !vis(12) || !vis(23) || !vis(24)) return false;
+  const sx = (lm[11].x + lm[12].x) / 2, sy = (lm[11].y + lm[12].y) / 2;
+  const hx = (lm[23].x + lm[24].x) / 2, hy = (lm[23].y + lm[24].y) / 2;
+  const tx = hx - sx, ty = hy - sy;
+  const torso = Math.hypot(tx, ty);
+  if (torso < 0.08) return false;
+  const ux = tx / torso, uy = ty / torso;
+  const shoulderW = Math.hypot(lm[11].x - lm[12].x, lm[11].y - lm[12].y);
+  return [15, 16].some(i => {
+    if (!vis(i)) return false;
+    const dx = lm[i].x - sx, dy = lm[i].y - sy;
+    const along = (dx * ux + dy * uy) / torso;
+    const lateral = Math.abs(-dx * uy + dy * ux);
+    return along > 0.1 && along < 0.65 && lateral < shoulderW * 0.55;
+  });
+}
+function updateChestHint(lm) {
+  const now = performance.now();
+  if (!handOnChest(lm)) { chestSince = null; return; }
+  if (chestSince === null) chestSince = now;
+  if (now - chestSince >= 2500) {
+    chestSince = null;
+    if (geminiToggle.checked && sheetWebAppUrl) requestAlarm('health', HEALTH_LABEL);
+  }
+}
+
+geminiToggle.addEventListener('change', () => {
+  try { localStorage.setItem(GEMINI_ON_KEY, geminiToggle.checked ? '1' : '0'); } catch (e) {}
+  restartGeminiScan();
+});
+geminiIntervalSel.addEventListener('change', () => {
+  try { localStorage.setItem(GEMINI_INT_KEY, geminiIntervalSel.value); } catch (e) {}
+  restartGeminiScan();
+});
+geminiNowBtn.addEventListener('click', () => {
+  if (!running) { setGeminiStatus('請先啟動攝影機', 'text-amber-400'); return; }
+  if (!sheetWebAppUrl) { setGeminiStatus('⚠️ 請先設定 Apps Script 網址', 'text-amber-400'); return; }
+  runGeminiScan('manual');
+});
+healthTestBtn.addEventListener('click', () => triggerAlarm('health', HEALTH_LABEL + '（測試）'));
+saveSheetBtn.addEventListener('click', refreshGeminiIdleStatus);
+clearSheetBtn.addEventListener('click', () => { sheetWebAppUrl = ''; restartGeminiScan(); });
+
+try {
+  geminiToggle.checked = localStorage.getItem(GEMINI_ON_KEY) === '1';
+  const savedInt = localStorage.getItem(GEMINI_INT_KEY);
+  if (savedInt !== null) geminiIntervalSel.value = savedInt;
+} catch (e) {}
+geminiCountEl.textContent = '今日已分析 ' + loadGeminiCount() + ' 次(本機估算)';
+refreshGeminiIdleStatus();
+</script>
+</body>
+</html>
